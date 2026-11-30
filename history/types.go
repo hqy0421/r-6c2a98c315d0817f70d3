@@ -19,6 +19,7 @@ type Checkpoint struct {
 	CommittedSeq    uint64                  `json:"committed_sequence"`
 	Identity        identity.Snapshot       `json:"identity"`
 	Receiver        []sampler.BatchFrontier `json:"receiver_frontiers"`
+	Quarantine      []sampler.Rejected      `json:"receiver_quarantine,omitempty"`
 	Delta           []delta.Frontier        `json:"delta_frontiers"`
 	Aggregate       aggregate.Snapshot      `json:"aggregate"`
 	ClockAnchors    []sampler.ClockAnchor   `json:"clock_anchors"`
@@ -50,11 +51,12 @@ type V1Sample struct {
 }
 
 type MigrationRecord struct {
-	SourceLine int                   `json:"source_line"`
-	State      string                `json:"state"`
-	Reason     string                `json:"reason,omitempty"`
-	Instance   *identity.InstanceKey `json:"instance,omitempty"`
-	Sample     *sampler.RawSample    `json:"sample,omitempty"`
+	SourceLine int                    `json:"source_line"`
+	State      string                 `json:"state"`
+	Reason     string                 `json:"reason,omitempty"`
+	Instance   *identity.InstanceKey  `json:"instance,omitempty"`
+	Candidates []identity.InstanceKey `json:"candidates,omitempty"`
+	Sample     *sampler.RawSample     `json:"sample,omitempty"`
 }
 
 type MigrationReport struct {

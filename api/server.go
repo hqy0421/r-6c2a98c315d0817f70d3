@@ -41,6 +41,7 @@ func (s *Server) routes() {
 	s.Mux.HandleFunc("GET /v1/metrics/{kind}/{uid}", s.metric)
 	s.Mux.HandleFunc("POST /v1/checkpoints", s.checkpoint)
 	s.Mux.HandleFunc("GET /v1/diagnostics", s.diagnostics)
+	s.Mux.HandleFunc("GET /v1/generations", s.generations)
 	s.Mux.HandleFunc("GET /v1/log", s.logFrames)
 	// Faults are a validation boundary, not an implicit production switch.
 	// The executable only exposes this route when explicitly enabled.
@@ -163,6 +164,29 @@ func (s *Server) checkpoint(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) diagnostics(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.Service.Diagnostics())
+}
+
+func (s *Server) generations(w http.ResponseWriter, r *http.Request) {
+	node := strings.TrimSpace(r.URL.Query().Get("node"))
+	if node == "" {
+		writeError(w, http.StatusBadRequest, "node query parameter is required")
+		return
+	}
+	cgroupID, err := strconv.ParseUint(r.URL.Query().Get("cgroup_id"), 10, 64)
+	if r.URL.Query().Has("cgroup_id") && err != nil {
+		writeError(w, http.StatusBadRequest, "cgroup_id must be numeric")
+		return
+	}
+	if r.URL.Query().Has("cgroup_id") {
+		chain, ok := s.Service.Registry.GenerationChain(node, cgroupID)
+		if !ok {
+			writeError(w, http.StatusNotFound, "no registered generation for node and cgroup id")
+			return
+		}
+		writeJSON(w, http.StatusOK, chain)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node": node, "chains": s.Service.Registry.GenerationChains(node, true)})
 }
 
 func (s *Server) logFrames(w http.ResponseWriter, _ *http.Request) {

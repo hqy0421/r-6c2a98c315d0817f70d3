@@ -66,14 +66,22 @@ func (r *Receiver) Ingest(batch Batch) BatchResult {
 		}
 		calibrated, err := r.clocks.Convert(raw.Node, raw.ClockAnchorEpoch, raw.ObservedAt)
 		if err != nil {
-			rejected := Rejected{Raw: raw, Reason: RejectClock, Detail: err.Error()}
+			rejected := Rejected{Raw: raw, Reason: RejectClock, Detail: err.Error(), QuarantinedAt: r.now()}
 			result.Rejected = append(result.Rejected, rejected)
 			r.quarantine = append(r.quarantine, rejected)
 			continue
 		}
-		resolved := r.registry.Resolve(raw.Node, raw.CgroupID, calibrated.Time)
+		resolved := r.registry.ResolveWithUncertainty(raw.Node, raw.CgroupID, calibrated.Time, calibrated.Uncertainty)
 		if resolved.State != identity.Resolved {
-			rejected := Rejected{Raw: raw, Reason: RejectIdentity, Detail: resolved.Reason, Candidates: resolved.Candidates}
+			// The sample is never attributed to whichever generation currently
+			// owns the cgroup: a late sample from a finished Pod stays
+			// quarantined with every intersecting generation attached as a
+			// candidate until its exact generation can be adjudicated.
+			rejected := Rejected{
+				Raw: raw, Reason: RejectIdentity, State: resolved.State, Detail: resolved.Reason,
+				Candidates: append([]identity.InstanceKey(nil), resolved.Candidates...),
+				ObservedAt: calibrated.Time, QuarantinedAt: r.now(),
+			}
 			result.Rejected = append(result.Rejected, rejected)
 			r.quarantine = append(r.quarantine, rejected)
 			continue
@@ -130,13 +138,17 @@ func (r *Receiver) ReplayQuarantine() BatchResult {
 		calibrated, err := r.clocks.Convert(item.Raw.Node, item.Raw.ClockAnchorEpoch, item.Raw.ObservedAt)
 		if err != nil {
 			item.Detail = err.Error()
+			item.QuarantinedAt = r.now()
 			result.Rejected = append(result.Rejected, item)
 			continue
 		}
-		resolved := r.registry.Resolve(item.Raw.Node, item.Raw.CgroupID, calibrated.Time)
+		resolved := r.registry.ResolveWithUncertainty(item.Raw.Node, item.Raw.CgroupID, calibrated.Time, calibrated.Uncertainty)
 		if resolved.State != identity.Resolved {
 			item.Detail = resolved.Reason
-			item.Candidates = resolved.Candidates
+			item.State = resolved.State
+			item.Candidates = append([]identity.InstanceKey(nil), resolved.Candidates...)
+			item.ObservedAt = calibrated.Time
+			item.QuarantinedAt = r.now()
 			result.Rejected = append(result.Rejected, item)
 			continue
 		}
@@ -179,4 +191,29 @@ func (r *Receiver) Quarantine() []Rejected {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Rejected(nil), r.quarantine...)
+}
+
+// QuarantineSummary groups isolated samples by adjudication state so the
+// diagnostic endpoint can show, without dumping every raw sample, how many
+// late, ambiguous, before-lifetime and unknown-cgroup samples are held.
+func (r *Receiver) QuarantineSummary() map[string]int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	summary := map[string]int{}
+	for _, item := range r.quarantine {
+		state := string(item.State)
+		if state == "" {
+			state = string(item.Reason)
+		}
+		summary[state]++
+	}
+	return summary
+}
+
+// RestoreQuarantine reloads samples isolated before the last checkpoint.
+// Restored items stay isolated: recovery never re-attributes them by name.
+func (r *Receiver) RestoreQuarantine(items []Rejected) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.quarantine = append([]Rejected(nil), items...)
 }

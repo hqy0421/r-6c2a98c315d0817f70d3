@@ -69,9 +69,16 @@ func PlanReplay(frames []sampler.Frame, checkpointSequence uint64, registry *ide
 				} else {
 					action.Subject = sample.ID()
 					if registry != nil {
-						if _, ok := registry.Get(sample.Instance); !ok {
+						registered, ok := registry.Get(sample.Instance)
+						switch {
+						case !ok:
 							action.State = "quarantine"
 							action.Reason = "sample instance is absent from identity state"
+							plan.Apply--
+							plan.Quarantine++
+						case registered.Workload.PodUID != sample.Workload.PodUID || registered.Workload.ControllerUID != sample.Workload.ControllerUID:
+							action.State = "quarantine"
+							action.Reason = "sample workload uid no longer matches its registered generation"
 							plan.Apply--
 							plan.Quarantine++
 						}

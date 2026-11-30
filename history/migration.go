@@ -24,6 +24,9 @@ func (r RegistryLegacyResolver) ResolveLegacy(node, containerName, podName strin
 	snapshot := r.Registry.Snapshot()
 	var matches []identity.Instance
 	for _, in := range snapshot.Instances {
+		// Names narrow the search but never decide it: the candidate must
+		// still contain the observed moment under the half-open lifetime
+		// rule, so a handoff boundary can match the successor only.
 		if in.Key.Node == node && in.Name == containerName && in.Workload.PodName == podName && in.Contains(observed) {
 			matches = append(matches, in)
 		}
@@ -64,7 +67,7 @@ func MigrateV1(path string, resolver LegacyResolver, batchPrefix string) (Migrat
 		resolution := resolver.ResolveLegacy(legacy.Node, legacy.ContainerName, legacy.PodName, observed)
 		if resolution.State != identity.Resolved {
 			report.Quarantined++
-			report.Records = append(report.Records, MigrationRecord{SourceLine: line, State: "quarantined", Reason: resolution.Reason})
+			report.Records = append(report.Records, MigrationRecord{SourceLine: line, State: "quarantined", Reason: resolution.Reason, Candidates: resolution.Candidates})
 			continue
 		}
 		raw := sampler.RawSample{

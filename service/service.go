@@ -48,6 +48,7 @@ type Service struct {
 	revision  uint64
 	retention time.Time
 	closed    bool
+	warnings  []string
 }
 
 func Open(config Config) (*Service, error) {
@@ -194,8 +195,10 @@ func (s *Service) Checkpoint() (history.Manifest, error) {
 	checkpoint := history.Checkpoint{
 		Schema: history.CurrentSchema, Revision: s.revision, CreatedAt: time.Now().UTC(),
 		CommittedOffset: position.Offset, CommittedSeq: position.Sequence,
-		Identity: s.Registry.Snapshot(), Receiver: s.Receiver.Frontiers(), Delta: s.Delta.Frontiers(),
-		Aggregate: s.Aggregate.Snapshot(), ClockAnchors: s.Clocks.Anchors(), RetentionStart: s.retention,
+		Identity: s.Registry.Snapshot(), Receiver: s.Receiver.Frontiers(),
+		Quarantine: s.Receiver.Quarantine(),
+		Delta:      s.Delta.Frontiers(),
+		Aggregate:  s.Aggregate.Snapshot(), ClockAnchors: s.Clocks.Anchors(), RetentionStart: s.retention,
 	}
 	manifest, err := s.History.Save(checkpoint)
 	if err != nil {
@@ -212,6 +215,7 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 		return history.RecoveryReport{}, err
 	}
 	report := history.RecoveryReport{CheckpointRevision: checkpoint.Revision, CheckpointOffset: checkpoint.CommittedOffset}
+	var warnings []string
 	registry := identity.NewRegistry()
 	if err := registry.Restore(checkpoint.Identity); err != nil {
 		return report, err
@@ -224,6 +228,11 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 	}
 	receiver := sampler.NewReceiver(registry, clocks)
 	receiver.RestoreFrontiers(checkpoint.Receiver)
+	// Samples isolated before the crash remain isolated after recovery.
+	receiver.RestoreQuarantine(checkpoint.Quarantine)
+	if len(checkpoint.Quarantine) > 0 {
+		warnings = append(warnings, fmt.Sprintf("restored %d quarantined samples that remain unattributed", len(checkpoint.Quarantine)))
+	}
 	deltas := delta.NewEngine(s.config.DeltaPolicy)
 	if err := deltas.RestoreFrontiers(checkpoint.Delta); err != nil {
 		return report, err
@@ -249,15 +258,24 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 			var in identity.Instance
 			if err := json.Unmarshal(frame.Payload, &in); err != nil {
 				report.Quarantined++
+				warnings = append(warnings, fmt.Sprintf("identity frame %d quarantined: %v", frame.Sequence, err))
 				continue
 			}
-			if _, _, err := registry.Register(in); err != nil && !errors.Is(err, identity.ErrInstanceConflict) {
+			// A conflicting identity frame cannot be merged by name or by
+			// cgroup id: the concrete generation and its UIDs are immutable.
+			if _, _, err := registry.Register(in); err != nil {
+				if errors.Is(err, identity.ErrInstanceConflict) || errors.Is(err, identity.ErrGenerationRegress) || errors.Is(err, identity.ErrWorkloadIdentity) {
+					report.Quarantined++
+					warnings = append(warnings, fmt.Sprintf("identity frame %s quarantined: %v", in.Key, err))
+					continue
+				}
 				return report, err
 			}
 		case sampler.FrameClock:
 			var anchor sampler.ClockAnchor
 			if err := json.Unmarshal(frame.Payload, &anchor); err != nil {
 				report.Quarantined++
+				warnings = append(warnings, fmt.Sprintf("clock frame %d quarantined: %v", frame.Sequence, err))
 				continue
 			}
 			if _, err := clocks.Add(anchor); err != nil {
@@ -267,6 +285,22 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 			var sample sampler.Sample
 			if err := json.Unmarshal(frame.Payload, &sample); err != nil {
 				report.Quarantined++
+				warnings = append(warnings, fmt.Sprintf("sample frame %d quarantined: %v", frame.Sequence, err))
+				continue
+			}
+			// Recovery never re-resolves by cgroup id or name. The frame's
+			// concrete generation key must exist and the workload UIDs stored
+			// at ingest time must still match that generation; anything else
+			// is isolated rather than replayed into a successor Pod.
+			registered, ok := registry.Get(sample.Instance)
+			if !ok {
+				report.Quarantined++
+				warnings = append(warnings, fmt.Sprintf("sample frame %d quarantined: instance %s absent from restored identity", frame.Sequence, sample.Instance))
+				continue
+			}
+			if registered.Workload.PodUID != sample.Workload.PodUID || registered.Workload.ControllerUID != sample.Workload.ControllerUID {
+				report.Quarantined++
+				warnings = append(warnings, fmt.Sprintf("sample frame %d quarantined: workload uid drift for %s", frame.Sequence, sample.Instance))
 				continue
 			}
 			sample.Replay = true
@@ -280,6 +314,7 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 		seenSeq = frame.Sequence
 		report.FramesApplied++
 	}
+	s.mu.Lock()
 	s.Registry = registry
 	s.Clocks = clocks
 	s.Receiver = receiver
@@ -287,6 +322,9 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 	s.Aggregate = aggregates
 	s.revision = checkpoint.Revision
 	s.retention = checkpoint.RetentionStart
+	s.warnings = warnings
+	s.mu.Unlock()
+	report.Warnings = warnings
 	return report, nil
 }
 
@@ -294,12 +332,39 @@ func (s *Service) Diagnostics() map[string]any {
 	position := s.Log.Position()
 	stats, statsErr := s.Catalog.Stats(context.Background())
 	problems, verifyErr := s.Catalog.Verify(context.Background())
+	nodes := map[string]struct{}{}
+	for _, in := range s.Registry.Snapshot().Instances {
+		nodes[in.Key.Node] = struct{}{}
+	}
+	nodeNames := make([]string, 0, len(nodes))
+	for node := range nodes {
+		nodeNames = append(nodeNames, node)
+	}
+	sort.Strings(nodeNames)
+	chains := make([]identity.GenerationChain, 0)
+	disputes := 0
+	for _, node := range nodeNames {
+		for _, chain := range s.Registry.GenerationChains(node, true) {
+			chains = append(chains, chain)
+			disputes += len(chain.BoundaryGaps) + len(chain.Overlaps)
+			if !chain.Monotonic {
+				disputes++
+			}
+		}
+	}
+	s.mu.Lock()
+	warnings := append([]string(nil), s.warnings...)
+	s.mu.Unlock()
 	return map[string]any{
 		"identity_version":     s.Registry.Version(),
 		"log_position":         position,
 		"receiver_frontiers":   s.Receiver.Frontiers(),
 		"delta_frontiers":      s.Delta.Frontiers(),
 		"quarantine":           s.Receiver.Quarantine(),
+		"quarantine_summary":   s.Receiver.QuarantineSummary(),
+		"generation_chains":    chains,
+		"generation_disputes":  disputes,
+		"recovery_warnings":    warnings,
 		"faults":               s.Faults.Snapshot(),
 		"retention_start":      s.retention,
 		"checkpoint_revision":  s.revision,
@@ -315,6 +380,16 @@ func errorText(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// RecoveryWarnings returns non-fatal integrity findings accumulated while
+// replaying the frame log. Each entry corresponds to at least one quarantined
+// frame, so operators can trace every isolated sample from the diagnostic
+// endpoint back to its concrete frame sequence.
+func (s *Service) RecoveryWarnings() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.warnings...)
 }
 
 func (s *Service) Close() error {

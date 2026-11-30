@@ -133,10 +133,14 @@ const (
 )
 
 type Rejected struct {
-	Raw        RawSample              `json:"sample"`
-	Reason     RejectReason           `json:"reason"`
-	Detail     string                 `json:"detail"`
-	Candidates []identity.InstanceKey `json:"candidates,omitempty"`
+	Raw           RawSample                `json:"sample"`
+	Reason        RejectReason             `json:"reason"`
+	State         identity.ResolutionState `json:"resolution_state,omitempty"`
+	Detail        string                   `json:"detail"`
+	Candidates    []identity.InstanceKey   `json:"candidates,omitempty"`
+	ObservedAt    time.Time                `json:"observed_at,omitempty"`
+	QuarantinedAt time.Time                `json:"quarantined_at"`
+	Replay        bool                     `json:"replay,omitempty"`
 }
 
 type BatchResult struct {

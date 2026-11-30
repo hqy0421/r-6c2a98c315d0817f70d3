@@ -75,6 +75,17 @@ func (s *Service) Health(ctx context.Context) HealthReport {
 	} else {
 		add("quarantine", HealthReady, "empty")
 	}
+	diag := s.Diagnostics()
+	if disputes, _ := diag["generation_disputes"].(int); disputes > 0 {
+		add("generation_boundaries", HealthDegraded, fmt.Sprintf("%d cgroup handoff boundaries have gaps or overlaps; ambiguous samples are quarantined", disputes))
+	} else {
+		add("generation_boundaries", HealthReady, "all reused cgroup ids have monotonic, non-overlapping generations")
+	}
+	if warnings := s.RecoveryWarnings(); len(warnings) > 0 {
+		add("recovery", HealthDegraded, fmt.Sprintf("%d recovery warnings; see diagnostics.recovery_warnings", len(warnings)))
+	} else {
+		add("recovery", HealthReady, "no replay warnings")
+	}
 	if len(s.Delta.Frontiers()) == 0 {
 		add("delta_frontier", HealthDegraded, "no container has established a cumulative endpoint")
 	} else {

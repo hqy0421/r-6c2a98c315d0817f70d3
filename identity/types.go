@@ -89,11 +89,24 @@ func (i Instance) Validate() error {
 	return nil
 }
 
+// Contains reports whether ts belongs to this concrete lifetime. Lifetimes on
+// one cgroup are half-open [StartedAt, FinishedAt): a handoff boundary belongs
+// exclusively to the successor generation, never to both instances.
 func (i Instance) Contains(ts time.Time) bool {
 	if ts.Before(i.StartedAt) {
 		return false
 	}
 	return i.FinishedAt == nil || ts.Before(*i.FinishedAt)
+}
+
+// Bounds returns the half-open [start, end) interval of the lifetime. An open
+// lifetime ends at the supplied openEnd sentinel.
+func (i Instance) Bounds(openEnd time.Time) (time.Time, time.Time) {
+	end := openEnd
+	if i.FinishedAt != nil {
+		end = *i.FinishedAt
+	}
+	return i.StartedAt, end
 }
 
 type ResolutionState string
@@ -111,6 +124,44 @@ type Resolution struct {
 	Instance   *Instance       `json:"instance,omitempty"`
 	Candidates []InstanceKey   `json:"candidates,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
+}
+
+// GenerationLink describes one handoff of a reused cgroup id between concrete
+// generations. It is the evidence path used by diagnostics to explain why a
+// sample was attributed to one Pod instead of its predecessor or successor.
+type GenerationLink struct {
+	Node       string       `json:"node"`
+	CgroupID   uint64       `json:"cgroup_id"`
+	Generation uint64       `json:"generation"`
+	Instance   InstanceKey  `json:"instance"`
+	PodUID     string       `json:"pod_uid"`
+	Controller string       `json:"controller_uid"`
+	StartedAt  time.Time    `json:"started_at"`
+	FinishedAt *time.Time   `json:"finished_at,omitempty"`
+	Open       bool         `json:"open"`
+	Next       *InstanceKey `json:"next_generation,omitempty"`
+}
+
+// GenerationChain is the ordered lifetime history of one (node, cgroup id)
+// pair, including every boundary that the registry could not adjudicate.
+type GenerationChain struct {
+	Node         string           `json:"node"`
+	CgroupID     uint64           `json:"cgroup_id"`
+	Links        []GenerationLink `json:"generations"`
+	Monotonic    bool             `json:"monotonic"`
+	BoundaryGaps []BoundaryGap    `json:"boundary_gaps,omitempty"`
+	Overlaps     []BoundaryGap    `json:"overlaps,omitempty"`
+}
+
+// BoundaryGap records a moment between two generations where attribution is
+// not fully determined: either an uncovered gap (no lifetime owns the moment)
+// or a registered overlap (more than one lifetime claims the moment).
+type BoundaryGap struct {
+	From   *InstanceKey `json:"from,omitempty"`
+	To     *InstanceKey `json:"to,omitempty"`
+	Start  time.Time    `json:"start"`
+	End    time.Time    `json:"end"`
+	Reason string       `json:"reason"`
 }
 
 func sortKeys(keys []InstanceKey) {
