@@ -1,0 +1,6 @@
+/var/
+/metricferry
+*.tmp
+*.sqlite-wal
+*.sqlite-shm
+

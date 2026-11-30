@@ -1,0 +1,4 @@
+{"node":"node-a","container_name":"app","pod_name":"app-0","controller_name":"orders","observed_millis":1796004000000,"cpu_usage_micros":100000,"memory_bytes":67108864,"sequence":1}
+{"node":"node-a","container_name":"app","pod_name":"app-0","controller_name":"orders","observed_millis":1796004001000,"cpu_usage_micros":350000,"memory_bytes":69206016,"sequence":2}
+{"node":"node-a","container_name":"app","pod_name":"app-0","controller_name":"orders","observed_millis":1796004002000,"cpu_usage_micros":50000,"memory_bytes":65011712,"sequence":3}
+{"node":"node-a","container_name":"app","pod_name":"app-0","controller_name":"orders","observed_millis":1796004031000,"cpu_usage_micros":90000,"memory_bytes":62914560,"sequence":4}
